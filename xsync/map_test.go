@@ -26,6 +26,11 @@ type point struct {
 	y int32
 }
 
+type integerKey interface {
+	int | int8 | int16 | int32 | int64 |
+		uint | uint8 | uint16 | uint32 | uint64 | uintptr
+}
+
 var benchmarkCases = []struct {
 	name           string
 	readPercentage int
@@ -87,6 +92,72 @@ func TestMap_EmptyStringKey(t *testing.T) {
 	}
 	if v != "foobar" {
 		t.Fatalf("value does not match: %v", v)
+	}
+}
+
+// TestMapHashUint64_NoDifferentialBias verifies that hashUint64 does
+// not exhibit seed-independent differential bias for XOR deltas
+// (see https://github.com/puzpuzpuz/xsync/issues/192).
+func TestMapHashUint64_NoDifferentialBias(t *testing.T) {
+	const (
+		nBuckets  = 256
+		mask      = nBuckets - 1
+		nTrials   = 100_000
+		threshold = 3.0
+	)
+	expected := float64(nTrials) / float64(nBuckets)
+
+	// Deltas from the issue report.
+	issueDeltas := []uint64{
+		0x0000015000000000,
+		0x0000004F00000000,
+		0x000000A300000000,
+		0x00000D0000000000,
+	}
+	// Structured deltas across various shift amounts.
+	var shiftedDeltas []uint64
+	for _, shift := range []uint{0, 8, 16, 24, 32, 40, 48} {
+		for k := uint64(1); k <= 64; k++ {
+			shiftedDeltas = append(shiftedDeltas, k<<shift)
+		}
+	}
+	// Single-bit and two-bit (Hamming distance 1-2) deltas.
+	var hammingDeltas []uint64
+	for b := 0; b < 64; b++ {
+		hammingDeltas = append(hammingDeltas, 1<<b)
+	}
+	for b1 := 0; b1 < 64; b1 += 4 {
+		for b2 := b1 + 1; b2 < 64; b2 += 4 {
+			hammingDeltas = append(hammingDeltas, (1<<b1)|(1<<b2))
+		}
+	}
+
+	allDeltas := make([]uint64, 0, len(issueDeltas)+len(shiftedDeltas)+len(hammingDeltas))
+	allDeltas = append(allDeltas, issueDeltas...)
+	allDeltas = append(allDeltas, shiftedDeltas...)
+	allDeltas = append(allDeltas, hammingDeltas...)
+
+	seeds := []uint64{0, 42, 0xDEADBEEF}
+	for _, seed := range seeds {
+		for _, delta := range allDeltas {
+			if delta == 0 {
+				continue
+			}
+			collisions := 0
+			for i := 0; i < nTrials; i++ {
+				v := uint64(i) * 0x9E3779B97F4A7C15 // spread values
+				h1 := HashUint64(seed, v)
+				h2 := HashUint64(seed, v^delta)
+				if (h1 & mask) == (h2 & mask) {
+					collisions++
+				}
+			}
+			ratio := float64(collisions) / expected
+			if ratio > threshold {
+				t.Errorf("seed=0x%x delta=0x%x: got %.2fx expected collision rate (threshold=%.1fx)",
+					seed, delta, ratio, threshold)
+			}
+		}
 	}
 }
 
@@ -526,7 +597,7 @@ func testParallelRangeRelaxed(t *testing.T, numGoroutines int) {
 	var totalIterations atomic.Int64
 
 	// Launch goroutines that iterate using RangeRelaxed.
-	for range numGoroutines / 2 {
+	for range max(1, numGoroutines/2) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -543,7 +614,7 @@ func testParallelRangeRelaxed(t *testing.T, numGoroutines int) {
 	}
 
 	// Launch goroutines that modify the map.
-	for range numGoroutines / 2 {
+	for range max(1, numGoroutines/2) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -567,6 +638,7 @@ func testParallelRangeRelaxed(t *testing.T, numGoroutines int) {
 }
 
 func TestMapParallelRangeRelaxed(t *testing.T) {
+	testParallelRangeRelaxed(t, 1)
 	testParallelRangeRelaxed(t, 2)
 	testParallelRangeRelaxed(t, runtime.GOMAXPROCS(0))
 	testParallelRangeRelaxed(t, 100)
@@ -585,7 +657,7 @@ func testParallelDeleteMatching(t *testing.T, numGoroutines int) {
 	var totalDeleted atomic.Int64
 
 	// Launch goroutines that delete even numbers.
-	for range numGoroutines / 2 {
+	for range max(1, numGoroutines/2) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -599,7 +671,7 @@ func testParallelDeleteMatching(t *testing.T, numGoroutines int) {
 	}
 
 	// Launch goroutines that re-add entries.
-	for range numGoroutines / 2 {
+	for range max(1, numGoroutines/2) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -632,6 +704,7 @@ func testParallelDeleteMatching(t *testing.T, numGoroutines int) {
 }
 
 func TestMapParallelDeleteMatching(t *testing.T) {
+	testParallelDeleteMatching(t, 1)
 	testParallelDeleteMatching(t, 2)
 	testParallelDeleteMatching(t, runtime.GOMAXPROCS(0))
 	testParallelDeleteMatching(t, 100)
@@ -698,126 +771,84 @@ func TestMapDeleteMatching_ConcurrentResize(t *testing.T) {
 	}
 }
 
-func TestMapStringStore(t *testing.T) {
-	const numEntries = 128
-	m := NewMap[string, int]()
+func testMapStoreKeys[K integerKey](t *testing.T, numEntries int) {
+	t.Helper()
+	m := NewMap[K, K]()
 	for i := range numEntries {
-		m.Store(strconv.Itoa(i), i)
+		m.Store(K(i), K(i))
 	}
 	for i := range numEntries {
-		v, ok := m.Load(strconv.Itoa(i))
+		v, ok := m.Load(K(i))
 		if !ok {
 			t.Fatalf("value not found for %d", i)
 		}
-		if v != i {
+		if v != K(i) {
 			t.Fatalf("values do not match for %d: %v", i, v)
 		}
 	}
 }
 
-func TestMapIntStore(t *testing.T) {
-	const numEntries = 128
-	m := NewMap[int, int]()
-	for i := range numEntries {
-		m.Store(i, i)
-	}
-	for i := range numEntries {
-		v, ok := m.Load(i)
-		if !ok {
-			t.Fatalf("value not found for %d", i)
+func TestMapStore_TypedKeys(t *testing.T) {
+	const n = 128
+	t.Run("int", func(t *testing.T) { testMapStoreKeys[int](t, n) })
+	t.Run("uint", func(t *testing.T) { testMapStoreKeys[uint](t, n) })
+	t.Run("int8", func(t *testing.T) { testMapStoreKeys[int8](t, n) })
+	t.Run("uint8", func(t *testing.T) { testMapStoreKeys[uint8](t, n) })
+	t.Run("int16", func(t *testing.T) { testMapStoreKeys[int16](t, n) })
+	t.Run("uint16", func(t *testing.T) { testMapStoreKeys[uint16](t, n) })
+	t.Run("int32", func(t *testing.T) { testMapStoreKeys[int32](t, n) })
+	t.Run("uint32", func(t *testing.T) { testMapStoreKeys[uint32](t, n) })
+	t.Run("int64", func(t *testing.T) { testMapStoreKeys[int64](t, n) })
+	t.Run("uint64", func(t *testing.T) { testMapStoreKeys[uint64](t, n) })
+	t.Run("uintptr", func(t *testing.T) { testMapStoreKeys[uintptr](t, n) })
+	t.Run("string", func(t *testing.T) {
+		m := NewMap[string, int]()
+		for i := range n {
+			m.Store(strconv.Itoa(i), i)
 		}
-		if v != i {
-			t.Fatalf("values do not match for %d: %v", i, v)
+		for i := range n {
+			v, ok := m.Load(strconv.Itoa(i))
+			if !ok {
+				t.Fatalf("value not found for %d", i)
+			}
+			if v != i {
+				t.Fatalf("values do not match for %d: %v", i, v)
+			}
 		}
-	}
-}
-
-func TestMapStore_Int64Keys(t *testing.T) {
-	const numEntries = 128
-	m := NewMap[int64, int64]()
-	for i := range numEntries {
-		m.Store(int64(i), int64(i))
-	}
-	for i := range numEntries {
-		v, ok := m.Load(int64(i))
-		if !ok {
-			t.Fatalf("value not found for %d", i)
+	})
+	t.Run("struct_intValues", func(t *testing.T) {
+		m := NewMap[point, int]()
+		for i := range n {
+			m.Store(point{int32(i), -int32(i)}, i)
 		}
-		if v != int64(i) {
-			t.Fatalf("values do not match for %d: %v", i, v)
+		for i := range n {
+			v, ok := m.Load(point{int32(i), -int32(i)})
+			if !ok {
+				t.Fatalf("value not found for %d", i)
+			}
+			if v != i {
+				t.Fatalf("values do not match for %d: %v", i, v)
+			}
 		}
-	}
-}
-
-func TestMapStore_Uint64Keys(t *testing.T) {
-	const numEntries = 128
-	m := NewMap[uint64, uint64]()
-	for i := range numEntries {
-		m.Store(uint64(i), uint64(i))
-	}
-	for i := range numEntries {
-		v, ok := m.Load(uint64(i))
-		if !ok {
-			t.Fatalf("value not found for %d", i)
+	})
+	t.Run("struct_structValues", func(t *testing.T) {
+		m := NewMap[point, point]()
+		for i := range n {
+			m.Store(point{int32(i), -int32(i)}, point{-int32(i), int32(i)})
 		}
-		if v != uint64(i) {
-			t.Fatalf("values do not match for %d: %v", i, v)
+		for i := range n {
+			v, ok := m.Load(point{int32(i), -int32(i)})
+			if !ok {
+				t.Fatalf("value not found for %d", i)
+			}
+			if v.x != -int32(i) {
+				t.Fatalf("x value does not match for %d: %v", i, v)
+			}
+			if v.y != int32(i) {
+				t.Fatalf("y value does not match for %d: %v", i, v)
+			}
 		}
-	}
-}
-
-func TestMapStore_UintptrKeys(t *testing.T) {
-	const numEntries = 128
-	m := NewMap[uintptr, uintptr]()
-	for i := range numEntries {
-		m.Store(uintptr(i), uintptr(i))
-	}
-	for i := range numEntries {
-		v, ok := m.Load(uintptr(i))
-		if !ok {
-			t.Fatalf("value not found for %d", i)
-		}
-		if v != uintptr(i) {
-			t.Fatalf("values do not match for %d: %v", i, v)
-		}
-	}
-}
-
-func TestMapStore_StructKeys_IntValues(t *testing.T) {
-	const numEntries = 128
-	m := NewMap[point, int]()
-	for i := range numEntries {
-		m.Store(point{int32(i), -int32(i)}, i)
-	}
-	for i := range numEntries {
-		v, ok := m.Load(point{int32(i), -int32(i)})
-		if !ok {
-			t.Fatalf("value not found for %d", i)
-		}
-		if v != i {
-			t.Fatalf("values do not match for %d: %v", i, v)
-		}
-	}
-}
-
-func TestMapStore_StructKeys_StructValues(t *testing.T) {
-	const numEntries = 128
-	m := NewMap[point, point]()
-	for i := range numEntries {
-		m.Store(point{int32(i), -int32(i)}, point{-int32(i), int32(i)})
-	}
-	for i := range numEntries {
-		v, ok := m.Load(point{int32(i), -int32(i)})
-		if !ok {
-			t.Fatalf("value not found for %d", i)
-		}
-		if v.x != -int32(i) {
-			t.Fatalf("x value does not match for %d: %v", i, v)
-		}
-		if v.y != int32(i) {
-			t.Fatalf("y value does not match for %d: %v", i, v)
-		}
-	}
+	})
 }
 
 func TestMapLoadOrStore(t *testing.T) {
@@ -1083,184 +1114,118 @@ func TestMapCompute_CancelOpOnOverflowBucket(t *testing.T) {
 	}
 }
 
-func TestMapStringStoreThenDelete(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[string, int]()
+func testMapStoreThenDeleteKeys[K integerKey](t *testing.T, numEntries int) {
+	t.Helper()
+	m := NewMap[K, K]()
 	for i := range numEntries {
-		m.Store(strconv.Itoa(i), i)
+		m.Store(K(i), K(i))
 	}
 	for i := range numEntries {
-		m.Delete(strconv.Itoa(i))
-		if _, ok := m.Load(strconv.Itoa(i)); ok {
+		m.Delete(K(i))
+		if _, ok := m.Load(K(i)); ok {
 			t.Fatalf("value was not expected for %d", i)
 		}
 	}
 }
 
-func TestMapIntStoreThenDelete(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[int32, int32]()
-	for i := range numEntries {
-		m.Store(int32(i), int32(i))
-	}
-	for i := range numEntries {
-		m.Delete(int32(i))
-		if _, ok := m.Load(int32(i)); ok {
-			t.Fatalf("value was not expected for %d", i)
+func TestMapStoreThenDelete_TypedKeys(t *testing.T) {
+	const n = 1000
+	const nByte = 200
+	t.Run("int", func(t *testing.T) { testMapStoreThenDeleteKeys[int](t, n) })
+	t.Run("uint", func(t *testing.T) { testMapStoreThenDeleteKeys[uint](t, n) })
+	t.Run("int8", func(t *testing.T) { testMapStoreThenDeleteKeys[int8](t, nByte) })
+	t.Run("uint8", func(t *testing.T) { testMapStoreThenDeleteKeys[uint8](t, nByte) })
+	t.Run("int16", func(t *testing.T) { testMapStoreThenDeleteKeys[int16](t, n) })
+	t.Run("uint16", func(t *testing.T) { testMapStoreThenDeleteKeys[uint16](t, n) })
+	t.Run("int32", func(t *testing.T) { testMapStoreThenDeleteKeys[int32](t, n) })
+	t.Run("uint32", func(t *testing.T) { testMapStoreThenDeleteKeys[uint32](t, n) })
+	t.Run("int64", func(t *testing.T) { testMapStoreThenDeleteKeys[int64](t, n) })
+	t.Run("uint64", func(t *testing.T) { testMapStoreThenDeleteKeys[uint64](t, n) })
+	t.Run("uintptr", func(t *testing.T) { testMapStoreThenDeleteKeys[uintptr](t, n) })
+	t.Run("string", func(t *testing.T) {
+		m := NewMap[string, int]()
+		for i := range n {
+			m.Store(strconv.Itoa(i), i)
 		}
-	}
+		for i := range n {
+			m.Delete(strconv.Itoa(i))
+			if _, ok := m.Load(strconv.Itoa(i)); ok {
+				t.Fatalf("value was not expected for %d", i)
+			}
+		}
+	})
+	t.Run("struct", func(t *testing.T) {
+		m := NewMap[point, string]()
+		for i := range n {
+			m.Store(point{int32(i), 42}, strconv.Itoa(i))
+		}
+		for i := range n {
+			m.Delete(point{int32(i), 42})
+			if _, ok := m.Load(point{int32(i), 42}); ok {
+				t.Fatalf("value was not expected for %d", i)
+			}
+		}
+	})
 }
 
-func TestMapStoreThenDelete_Int64Keys(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[int64, int64]()
+func testMapStoreThenLoadAndDeleteKeys[K integerKey](t *testing.T, numEntries int) {
+	t.Helper()
+	m := NewMap[K, K]()
 	for i := range numEntries {
-		m.Store(int64(i), int64(i))
+		m.Store(K(i), K(i))
 	}
 	for i := range numEntries {
-		m.Delete(int64(i))
-		if _, ok := m.Load(int64(i)); ok {
-			t.Fatalf("value was not expected for %d", i)
-		}
-	}
-}
-
-func TestMapStoreThenDelete_Uint64Keys(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[uint64, uint64]()
-	for i := range numEntries {
-		m.Store(uint64(i), uint64(i))
-	}
-	for i := range numEntries {
-		m.Delete(uint64(i))
-		if _, ok := m.Load(uint64(i)); ok {
-			t.Fatalf("value was not expected for %d", i)
-		}
-	}
-}
-
-func TestMapStoreThenDelete_UintptrKeys(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[uintptr, uintptr]()
-	for i := range numEntries {
-		m.Store(uintptr(i), uintptr(i))
-	}
-	for i := range numEntries {
-		m.Delete(uintptr(i))
-		if _, ok := m.Load(uintptr(i)); ok {
-			t.Fatalf("value was not expected for %d", i)
-		}
-	}
-}
-
-func TestMapStructStoreThenDelete(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[point, string]()
-	for i := range numEntries {
-		m.Store(point{int32(i), 42}, strconv.Itoa(i))
-	}
-	for i := range numEntries {
-		m.Delete(point{int32(i), 42})
-		if _, ok := m.Load(point{int32(i), 42}); ok {
-			t.Fatalf("value was not expected for %d", i)
-		}
-	}
-}
-
-func TestMapStringStoreThenLoadAndDelete(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[string, int]()
-	for i := range numEntries {
-		m.Store(strconv.Itoa(i), i)
-	}
-	for i := range numEntries {
-		if v, loaded := m.LoadAndDelete(strconv.Itoa(i)); !loaded || v != i {
-			t.Fatalf("value was not found or different for %d: %v", i, v)
-		}
-		if _, ok := m.Load(strconv.Itoa(i)); ok {
-			t.Fatalf("value was not expected for %d", i)
-		}
-	}
-}
-
-func TestMapIntStoreThenLoadAndDelete(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[int, int]()
-	for i := range numEntries {
-		m.Store(i, i)
-	}
-	for i := range numEntries {
-		if _, loaded := m.LoadAndDelete(i); !loaded {
+		if _, loaded := m.LoadAndDelete(K(i)); !loaded {
 			t.Fatalf("value was not found for %d", i)
 		}
-		if _, ok := m.Load(i); ok {
+		if _, ok := m.Load(K(i)); ok {
 			t.Fatalf("value was not expected for %d", i)
 		}
 	}
 }
 
-func TestMapStoreThenLoadAndDelete_Int64Keys(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[int64, int64]()
-	for i := range numEntries {
-		m.Store(int64(i), int64(i))
-	}
-	for i := range numEntries {
-		if _, loaded := m.LoadAndDelete(int64(i)); !loaded {
-			t.Fatalf("value was not found for %d", i)
+func TestMapStoreThenLoadAndDelete_TypedKeys(t *testing.T) {
+	const n = 1000
+	const nByte = 200
+	t.Run("int", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[int](t, n) })
+	t.Run("uint", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[uint](t, n) })
+	t.Run("int8", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[int8](t, nByte) })
+	t.Run("uint8", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[uint8](t, nByte) })
+	t.Run("int16", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[int16](t, n) })
+	t.Run("uint16", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[uint16](t, n) })
+	t.Run("int32", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[int32](t, n) })
+	t.Run("uint32", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[uint32](t, n) })
+	t.Run("int64", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[int64](t, n) })
+	t.Run("uint64", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[uint64](t, n) })
+	t.Run("uintptr", func(t *testing.T) { testMapStoreThenLoadAndDeleteKeys[uintptr](t, n) })
+	t.Run("string", func(t *testing.T) {
+		m := NewMap[string, int]()
+		for i := range n {
+			m.Store(strconv.Itoa(i), i)
 		}
-		if _, ok := m.Load(int64(i)); ok {
-			t.Fatalf("value was not expected for %d", i)
+		for i := range n {
+			if v, loaded := m.LoadAndDelete(strconv.Itoa(i)); !loaded || v != i {
+				t.Fatalf("value was not found or different for %d: %v", i, v)
+			}
+			if _, ok := m.Load(strconv.Itoa(i)); ok {
+				t.Fatalf("value was not expected for %d", i)
+			}
 		}
-	}
-}
-
-func TestMapStoreThenLoadAndDelete_Uint64Keys(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[uint64, uint64]()
-	for i := range numEntries {
-		m.Store(uint64(i), uint64(i))
-	}
-	for i := range numEntries {
-		if _, loaded := m.LoadAndDelete(uint64(i)); !loaded {
-			t.Fatalf("value was not found for %d", i)
+	})
+	t.Run("struct", func(t *testing.T) {
+		m := NewMap[point, int]()
+		for i := range n {
+			m.Store(point{42, int32(i)}, i)
 		}
-		if _, ok := m.Load(uint64(i)); ok {
-			t.Fatalf("value was not expected for %d", i)
+		for i := range n {
+			if _, loaded := m.LoadAndDelete(point{42, int32(i)}); !loaded {
+				t.Fatalf("value was not found for %d", i)
+			}
+			if _, ok := m.Load(point{42, int32(i)}); ok {
+				t.Fatalf("value was not expected for %d", i)
+			}
 		}
-	}
-}
-
-func TestMapStoreThenLoadAndDelete_UintptrKeys(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[uintptr, uintptr]()
-	for i := range numEntries {
-		m.Store(uintptr(i), uintptr(i))
-	}
-	for i := range numEntries {
-		if _, loaded := m.LoadAndDelete(uintptr(i)); !loaded {
-			t.Fatalf("value was not found for %d", i)
-		}
-		if _, ok := m.Load(uintptr(i)); ok {
-			t.Fatalf("value was not expected for %d", i)
-		}
-	}
-}
-
-func TestMapStructStoreThenLoadAndDelete(t *testing.T) {
-	const numEntries = 1000
-	m := NewMap[point, int]()
-	for i := range numEntries {
-		m.Store(point{42, int32(i)}, i)
-	}
-	for i := range numEntries {
-		if _, loaded := m.LoadAndDelete(point{42, int32(i)}); !loaded {
-			t.Fatalf("value was not found for %d", i)
-		}
-		if _, ok := m.Load(point{42, int32(i)}); ok {
-			t.Fatalf("value was not expected for %d", i)
-		}
-	}
+	})
 }
 
 func TestMapStoreThenParallelDelete_DoesNotShrinkBelowMinTableLen(t *testing.T) {
@@ -2282,6 +2247,73 @@ func benchmarkMapIntKeys(
 			}
 		}
 	})
+}
+
+// benchmarkMapAlignBucketCounts straddle the [16, 512) bucket window where
+// make([]bucketPadded, n) gets prefixed by the 8-byte malloc header, leaving
+// the slice base at offset 8 (mod 64) so each bucket straddles two cache lines.
+// See the bucket struct field-order comment in map.go.
+var benchmarkMapAlignBucketCounts = []int{32, 64, 128, 256, 512, 1024}
+
+// newAlignBenchMap returns a grow-only Map[int, int] whose table contains
+// exactly targetBuckets root buckets, pre-populated to ~50% load factor. All
+// numEntries keys are present, so writes overwrite in place and the table never
+// resizes out of the targeted bucket count.
+func newAlignBenchMap(b *testing.B, targetBuckets int) (m *Map[int, int], numEntries int) {
+	// sizeHint that resolves to exactly targetBuckets root buckets.
+	sizeHint := int(float64(targetBuckets) * EntriesPerMapBucket * MapLoadFactor)
+	m = NewMap[int, int](WithPresize(sizeHint), WithGrowOnly())
+	if rb := m.Stats().RootBuckets; rb != targetBuckets {
+		b.Fatalf("got %d root buckets, want %d", rb, targetBuckets)
+	}
+	numEntries = targetBuckets * EntriesPerMapBucket / 2 // ~50% load factor
+	for i := range numEntries {
+		m.Store(i, i)
+	}
+	if rb := m.Stats().RootBuckets; rb != targetBuckets {
+		b.Fatalf("table resized to %d root buckets during warm-up, want %d", rb, targetBuckets)
+	}
+	return m, numEntries
+}
+
+// BenchmarkMapAlign_Write measures concurrent Store throughput into a table
+// with a fixed root-bucket count. Every key already exists, so stores overwrite
+// in place and the table never resizes; this isolates the per-bucket mutex
+// write and exposes false sharing between adjacent buckets when the buckets
+// slice is not cache-line aligned.
+func BenchmarkMapAlign_Write(b *testing.B) {
+	for _, n := range benchmarkMapAlignBucketCounts {
+		b.Run("buckets="+strconv.Itoa(n), func(b *testing.B) {
+			m, numEntries := newAlignBenchMap(b, n)
+			runParallel(b, func(pb *testing.PB) {
+				for pb.Next() {
+					m.Store(int(Cheaprand()%uint32(numEntries)), 1)
+				}
+			})
+		})
+	}
+}
+
+// BenchmarkMapAlign_Mixed measures a 90% Load / 10% Store workload against a
+// fixed root-bucket count. It exposes the writer-invalidates-reader pattern: a
+// writer on bucket[i] shoots down the cache line that a concurrent reader of
+// bucket[i+1] is touching when the two buckets share a cache line.
+func BenchmarkMapAlign_Mixed(b *testing.B) {
+	for _, n := range benchmarkMapAlignBucketCounts {
+		b.Run("buckets="+strconv.Itoa(n), func(b *testing.B) {
+			m, numEntries := newAlignBenchMap(b, n)
+			runParallel(b, func(pb *testing.PB) {
+				for pb.Next() {
+					i := int(Cheaprand() % uint32(numEntries))
+					if Cheaprand()%10 == 0 {
+						m.Store(i, 1)
+					} else {
+						m.Load(i)
+					}
+				}
+			})
+		})
+	}
 }
 
 func BenchmarkMapRange(b *testing.B) {
