@@ -31,6 +31,7 @@ func main() {
 	m.Store("C", 5)
 	m.LoadOrStore("D", 6)
 
+	// Range order is not stable.
 	m.Range(func(key string, value int) bool {
 		fmt.Printf("Key -> %s | Value -> %d\n", key, value)
 		return true
@@ -39,7 +40,7 @@ func main() {
 	m.Delete("A")
 	m.Delete("C")
 	m.Delete("D")
-	// delete is safe even if a key doesn't exists
+	// delete is safe even if a key doesn't exist
 	m.Delete("B")
 	m.Delete("E")
 
@@ -53,7 +54,5 @@ func main() {
 // B 2 false
 // B 2 true
 // B 3 true
-// Key -> D | Value -> 6
-// Key -> A | Value -> 1
-// Key -> C | Value -> 5
+// Key -> ... | Value -> ...  (A, C, and D; order is not stable)
 // map size is 0

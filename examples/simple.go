@@ -31,6 +31,7 @@ func main() {
 	c.SetDefault("C", 2)
 	c.SetForever("D", 3)
 
+	// Range order is not stable.
 	c.Range(func(key string, value int) bool {
 		fmt.Printf("Key -> %s | Value -> %d\n", key, value)
 		return true
@@ -39,7 +40,7 @@ func main() {
 	c.Delete("A")
 	c.Delete("C")
 	c.Delete("D")
-	// delete is safe even if a key doesn't exists
+	// delete is safe even if a key doesn't exist
 	c.Delete("B")
 	c.Delete("E")
 
@@ -56,7 +57,5 @@ func main() {
 // B 2 false
 // B 2 true
 // B 3 true
-// Key -> D | Value -> 3
-// Key -> C | Value -> 2
-// Key -> A | Value -> 1
+// Key -> ... | Value -> ...  (A, C, and D; order is not stable)
 // cleanup complete

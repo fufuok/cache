@@ -632,6 +632,68 @@ func TestCache_DeleteExpired(t *testing.T) {
 	}
 }
 
+// DeleteExpired must keep a value refreshed after the expired snapshot and must not evict it.
+func TestCache_DeleteExpiredKeepsRefreshedValue(t *testing.T) {
+	var evicted atomic.Int64
+	c := New[string, int](
+		WithCleanupInterval[string, int](0),
+		WithEvictedCallback(func(k string, v int) {
+			if k == "keep" {
+				t.Errorf("refreshed key was evicted: %d", v)
+			}
+			evicted.Add(int64(v))
+		}),
+	)
+	c.Set("keep", 1, time.Millisecond)
+	c.Set("drop", 2, time.Millisecond)
+	time.Sleep(5 * time.Millisecond)
+
+	deleteExpiredBeforeConfirm = func() {
+		c.SetForever("keep", 7)
+	}
+	t.Cleanup(func() { deleteExpiredBeforeConfirm = nil })
+
+	c.DeleteExpired()
+
+	v, ok := c.Get("keep")
+	if !ok || v != 7 {
+		t.Fatalf("refreshed value lost: ok=%v v=%d", ok, v)
+	}
+	if _, ok = c.Get("drop"); ok {
+		t.Fatal("expired key should be removed")
+	}
+	if got := evicted.Load(); got != 2 {
+		t.Fatalf("evicted callback sum = %d, want 2", got)
+	}
+}
+
+// If another path deletes the key after the expired snapshot, cleanup must not callback again.
+func TestCache_DeleteExpiredSkipsAlreadyDeleted(t *testing.T) {
+	var evicted atomic.Int64
+	c := New[string, int](
+		WithCleanupInterval[string, int](0),
+		WithEvictedCallback(func(string, int) {
+			evicted.Add(1)
+		}),
+	)
+	c.Set("k", 1, time.Millisecond)
+	time.Sleep(5 * time.Millisecond)
+
+	deleteExpiredBeforeConfirm = func() {
+		c.Delete("k")
+	}
+	t.Cleanup(func() { deleteExpiredBeforeConfirm = nil })
+
+	c.DeleteExpired()
+
+	if _, ok := c.Get("k"); ok {
+		t.Fatal("key should stay deleted")
+	}
+	if got := evicted.Load(); got != 1 {
+		t.Fatalf("evicted callback count = %d, want 1", got)
+	}
+}
+
 func countBasedOnTypedRange(c Cache[string, int]) int {
 	size := 0
 	c.Range(func(key string, value int) bool {

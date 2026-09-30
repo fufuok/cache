@@ -6,6 +6,12 @@ Based on [puzpuzpuz/xsync](https://github.com/puzpuzpuz/xsync). thx.
 
 See: [Benchmarks](#-benchmarks).
 
+## When to use
+
+Best for one in-process cache of up to about 1 million items, especially read-heavy or moderate-write workloads. Typical uses are config, routing, deduplication, and short-lived computed results. Integer or short string keys fit best.
+
+Not a size-bounded cache. Do not use it as an unbounded session store, or when keys come directly from untrusted input. Above 1 million items, increase the cleanup interval or split the data across caches.
+
 ## ⚙️ Installation
 
 ```go

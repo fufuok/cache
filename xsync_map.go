@@ -378,23 +378,45 @@ type kv[K comparable, V any] struct {
 	v V
 }
 
-// DeleteExpired delete all expired items from the cache.
+// deleteExpiredBeforeConfirm is test-only.
+// Range only snapshots expired entries. The hook opens the refresh window
+// so tests can prove a newer value is not deleted.
+var deleteExpiredBeforeConfirm func()
+
+// DeleteExpired deletes expired items from the cache.
+// A snapshot can be stale: the key may have been refreshed or deleted after
+// Range copied it. Re-check under the bucket lock and delete only if the
+// current value is still expired. The callback receives that removed value.
 func (c *xsyncMap[K, V]) DeleteExpired() {
 	var evictedItems []kv[K, V]
 	ec := c.EvictedCallback()
 	now := time.Now().UnixNano()
 	c.items.Range(func(k K, v item[V]) bool {
-		i := v
-		if i.expiredWithNow(now) {
-			c.items.Delete(k)
-			if ec != nil {
-				evictedItems = append(evictedItems, kv[K, V]{k, i.v})
+		if !v.expiredWithNow(now) {
+			return true
+		}
+		if deleteExpiredBeforeConfirm != nil {
+			deleteExpiredBeforeConfirm()
+		}
+		// Compute runs under the bucket lock. Delete only if the current value
+		// is still expired, and record the value that was actually removed.
+		var removed item[V]
+		deleted := false
+		c.items.Compute(k, func(cur item[V], loaded bool) (item[V], ComputeOp) {
+			if loaded && cur.expired() {
+				removed = cur
+				deleted = true
+				return item[V]{}, DeleteOp
 			}
+			return cur, CancelOp
+		})
+		if deleted && ec != nil {
+			evictedItems = append(evictedItems, kv[K, V]{k, removed.v})
 		}
 		return true
 	})
-	for _, v := range evictedItems {
-		ec(v.k, v.v)
+	for _, item := range evictedItems {
+		ec(item.k, item.v)
 	}
 }
 

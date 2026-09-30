@@ -17,7 +17,7 @@ This example demonstrates how to use `ItemsWithExpiration()` and `LoadItemsWithE
 - Exporting cache contents to a JSON file preserving expiration information
 - Clearing cache (simulating application restart)
 - Restoring cache from JSON with different expiration strategies
-- Handling expired items during restoration
+- Restoring original expiration times. The 3s pause does not expire the 10s session, so this run restores all 5 items.
 
 ## Key Methods Used
 

@@ -17,6 +17,7 @@ func main() {
 		cache.WithCleanupInterval[string, int](500*time.Millisecond),
 		cache.WithEvictedCallback[string, int](OnEvicted),
 	)
+	defer c.Close()
 	// or:
 	// c = cache.NewDefault(1*time.Second, 500*time.Millisecond, OnEvicted)
 
@@ -66,8 +67,8 @@ func main() {
 // B 2 true
 // Evicted: K -> B | V -> 3
 // B 3 true
+// Evicted: K -> A | V -> 1  (A and C; eviction order is not stable)
 // Evicted: K -> C | V -> 2
-// Evicted: K -> A | V -> 1
 // Key -> D | Value -> 3
 // Evicted: K -> D | V -> 3
 // cleanup complete
